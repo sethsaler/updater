@@ -3,8 +3,12 @@
 <!--
   LaunchAgent template for update-all-clis
   Copy this to ~/Library/LaunchAgents/
-  Edit the ProgramArguments path to match your installation location.
-  Then load with: launchctl load ~/Library/LaunchAgents/com.YOURUSER.update-all-clis.plist
+  Replace YOURUSER and the executable path, then create the log directory.
+  ./install.sh with the launchd option fills these paths and verifies the job.
+  To load a hand-edited template:
+      launchctl enable gui/$(id -u)/com.YOURUSER.update-all-clis
+      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.YOURUSER.update-all-clis.plist
+      launchctl print gui/$(id -u)/com.YOURUSER.update-all-clis
 
   Logs: ~/.config/update-all-clis/logs/update-all-clis.log (and .err)
 -->
@@ -47,6 +51,8 @@
 	<dict>
 		<key>UPDATE_ALL_CLIS_NO_NOTIFY</key>
 		<string>1</string>
+		<key>UPDATE_ALL_CLIS_SUMMARY_FILE</key>
+		<string>/Users/YOURUSER/.config/update-all-clis/last-run-summary.txt</string>
 		<key>PATH</key>
 		<string>/opt/homebrew/bin:/usr/local/bin:/Users/YOURUSER/.local/bin:/Users/YOURUSER/.cargo/bin:/Users/YOURUSER/go/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 	</dict>

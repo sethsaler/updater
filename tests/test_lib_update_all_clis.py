@@ -322,6 +322,21 @@ class TestEmitLines(unittest.TestCase):
         bulk_npm = [l for l in lines if self.parts(l)[0] == "bulk" and self.parts(l)[1] == "npm"]
         self.assertEqual(len(bulk_npm), 1)
 
+    def test_all_binaries_known_still_sweeps_manager_libraries(self):
+        with open(self.cache_path, "w") as cache:
+            json.dump([{"name": "bar", "origin": "npm"}], cache)
+        def jobs(only=None, skip=None, **kwargs):
+            lines = collect_emit_lines(self.cache_path, self.cfg, only, skip, **kwargs)
+            return [self.parts(line)[:2] for line in lines]
+        self.assertEqual(jobs(), [["known", "bar"], ["bulk", "npm"]])
+        self.assertEqual(jobs(only="bar"), [["known", "bar"]])
+        self.assertEqual(jobs(skip="npm"), [])
+        self.assertEqual(jobs(held_config={"npm"}), [["known", "bar"], ["held", "npm"]])
+        self.assertEqual(jobs(held_config={"bar"}), [["held", "bar"]])
+        from unittest.mock import patch
+        with patch.dict(os.environ, SKIP="bar"):
+            self.assertEqual(jobs(), [["known", "bar"]])
+
 class TestDeriveFixCommand(unittest.TestCase):
     def d(self, cmd, kind="known", name="tool", fix_cfg=None):
         from lib_update_all_clis import derive_fix_command
@@ -868,6 +883,7 @@ class TestHistoryAppend(unittest.TestCase):
     def test_skip_lines_ignored(self):
         lines = [
             "skip" + EMIT_SEP + "orphan" + EMIT_SEP + EMIT_SEP,
+            self._line("known", "explicitly-skipped", "false", 3, 1, 2),
             self._line("known", "foo", "echo foo", 0, 1, 2),
         ]
         appended = history_append(self.history_path, "run1", lines, {}, {})
@@ -883,6 +899,31 @@ class TestHistoryAppend(unittest.TestCase):
         rec = load_history_records(self.history_path)[0]
         self.assertEqual(rec["version_before"], "?")
         self.assertEqual(rec["version_after"], "?")
+
+    def test_history_and_summary_surface_partial_package_deferrals(self):
+        import subprocess
+        line = self._line("bulk", "uv/pip", "uv tool upgrade --all", 0, 100, 105)
+        deferred = ["Deferred local-wheel: installation source is missing."]
+        lines = [line + EMIT_SEP + json.dumps(deferred), self._line("known", "foo", "true", 0, 106, 107)]
+        history_append(self.history_path, "run1", lines, {}, {})
+        uv, foo = load_history_records(self.history_path)
+        self.assertEqual(uv["status"], "ok")
+        self.assertEqual(uv["deferred"], deferred)
+        self.assertNotIn("deferred", foo)
+        rendered = "[uv/pip] local-wheel: installation source is missing."
+        self.assertIn(rendered, format_history(self.history_path))
+        results = os.path.join(self.dirpath, "results")
+        snapshot = os.path.join(self.dirpath, "versions.json")
+        with open(results, "w") as stream:
+            stream.write("\n".join(lines))
+        with open(snapshot, "w") as stream:
+            json.dump({}, stream)
+        for flags in ([], ["--color"]):
+            output = subprocess.check_output([
+                sys.executable, os.path.join(REPO_ROOT, "lib_update_all_clis.py"),
+                "run-summary", snapshot, snapshot, "2", "0", "--results-file", results, *flags,
+            ], text=True)
+            self.assertIn(rendered, output)
 
     def test_no_valid_lines_appends_nothing(self):
         appended = history_append(self.history_path, "run1", ["", "garbage"], {}, {})
@@ -1676,12 +1717,23 @@ class TestScanDirsConfig(unittest.TestCase):
                     "  for a in \"$@\"; do\n"
                     "    [[ \"$a\" == \"" + fail_pkg + "\" ]] && exit 1\n"
                     "  done\n"
+                    "  printf '{\"name\":\"%s\",\"version\":\"2.0.0\"}\\n' \"${!#}\" "
+                    "> \"$HOME/lib/node_modules/${!#}/package.json\"\n"
                     "  exit 0\n"
                     "fi\n"
                     "exit 0\n")
         os.chmod(stub, 0o755)
+        # Keep this real config invocation inside its test prefix on hosts
+        # with their own Homebrew/Node installation.
+        script_dir = os.path.join(d, "scripts")
+        os.mkdir(script_dir)
+        with open(os.path.join(script_dir, "update_npm_globals.py"), "w") as f:
+            f.write("from scripts import update_npm_globals as updater\n"
+                    "updater.SYSTEM_PREFIXES = ()\n"
+                    "raise SystemExit(updater.main())\n")
         cfg = load_merge(os.path.join(REPO_ROOT, "tool_config.json"), None)
-        env = dict(os.environ, HOME=d, LIB_SCRIPT=os.path.join(REPO_ROOT, "lib_update_all_clis.py"),
+        env = dict(os.environ, HOME=d, LIB_SCRIPT=os.path.join(d, "lib_update_all_clis.py"),
+                   HOMEBREW_PREFIX="", NVM_DIR=os.path.join(d, ".nvm"), PYTHONPATH=REPO_ROOT,
                    PATH=d + os.pathsep + os.environ.get("PATH", ""))
         proc = subprocess.run(["bash", "-c", cfg["bulk"]["npm"]],
                               env=env, capture_output=True, text=True)
@@ -2191,6 +2243,14 @@ class TestIncrementalScanMerge(unittest.TestCase):
         ))
         names = sorted(t["name"] for t in out if "name" in t)
         self.assertEqual(names, ["fnm", "untouched"])
+
+    def test_removed_manager_sentinel_is_not_copied_into_new_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = os.path.join(directory, "cache.json")
+            with open(cache, "w") as f:
+                json.dump([{"name": "uv", "origin": "uv"}], f)
+            refreshed = json.loads(incremental_scan_merge([], cache, "now", extra_tools=[]))
+            self.assertFalse(any("name" in item for item in refreshed))
 
     def test_tree_mode_scans_one_level_of_bin_subdirs(self):
         dirpath = tempfile.mkdtemp()
@@ -2934,6 +2994,18 @@ class TestQwenKnown(unittest.TestCase):
 
 class TestLooksLikeVersion(unittest.TestCase):
     """Issue #16: probe output must look version-like or fall through to '?'."""
+
+    def test_unsuccessful_tool_and_manager_probes_reject_timestamped_errors(self):
+        import lib_update_all_clis as m
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            binary = os.path.join(directory, "fixture-probe")
+            with open(binary, "w") as f:
+                f.write("#!/bin/sh\necho '2026-12-01 ERR CLI Error {'\nexit 1\n")
+            os.chmod(binary, 0o755)
+            with patch.dict(os.environ, PATH=directory):
+                self.assertEqual(m.probe_version("fixture-probe"), "?")
+                self.assertEqual(m._probe_single((binary, "--version")), "?")
 
     def _check(self, line):
         from lib_update_all_clis import _looks_like_version

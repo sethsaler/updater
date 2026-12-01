@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # install.sh — Install update-all-clis and optionally set up a LaunchAgent
-# Usage: ./install.sh [--launchd]
+# Usage: ./install.sh [--launchd | --systemd] [--dir <path>]
 #
 # Options:
 #   --launchd        Set up a macOS LaunchAgent (interactive frequency prompt)
@@ -12,7 +12,8 @@ set -eu
 
 INSTALL_DIR="${INSTALL_DIR:-$HOME/update-all-clis}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/update-all-clis/logs"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+LOG_DIR="$CONFIG_HOME/update-all-clis/logs"
 
 info() { echo -e "==> $*"; }
 warn() { echo -e "!! $*"; }
@@ -20,221 +21,159 @@ warn() { echo -e "!! $*"; }
 install_script() {
   info "Installing to $INSTALL_DIR..."
   mkdir -p "$INSTALL_DIR"
-  cp "$SCRIPT_DIR/update_all_clis.sh" "$INSTALL_DIR/"
-  cp "$SCRIPT_DIR/tool_config.json" "$INSTALL_DIR/"
-  cp "$SCRIPT_DIR/lib_update_all_clis.py" "$INSTALL_DIR/"
-  cp "$SCRIPT_DIR/tui_update_all_clis.py" "$INSTALL_DIR/"
-  chmod +x "$INSTALL_DIR/update_all_clis.sh"
-  if [[ -d "$SCRIPT_DIR/scripts" ]]; then
-    mkdir -p "$INSTALL_DIR/scripts"
-    for f in "$SCRIPT_DIR/scripts"/*.sh "$SCRIPT_DIR"/scripts/update_*.py; do
-      [[ -f "$f" ]] || continue
-      cp "$f" "$INSTALL_DIR/scripts/"
-      chmod +x "$INSTALL_DIR/scripts/$(basename "$f")"
-    done
-  fi
+  INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
+  python3 - "$SCRIPT_DIR" "$INSTALL_DIR" "$CONFIG_HOME/update-all-clis/locks" <<'PY'
+import fcntl
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+source, dest, lock_dir = map(Path, sys.argv[1:])
+lock_dir.mkdir(parents=True, exist_ok=True)
+with (lock_dir / "run.lock").open("a") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("An update is in progress. Run the installer again after it finishes.")
+    if not source.samefile(dest):
+        helpers = sorted((source / "scripts").glob("*.sh")) + sorted((source / "scripts").glob("update_*.py"))
+        files = helpers + [source / name for name in (
+            "lib_update_all_clis.py", "tui_update_all_clis.py", "tool_config.json", "update_all_clis.sh",
+        )]
+        with tempfile.TemporaryDirectory(dir=dest) as tmp:
+            staged = Path(tmp)
+            for file in files:
+                rel = file.relative_to(source)
+                (staged / rel.parent).mkdir(exist_ok=True)
+                shutil.copy(file, staged / rel)
+                if file in helpers or file.suffix == ".sh":
+                    (staged / rel).chmod((staged / rel).stat().st_mode | 0o111)
+            (dest / "scripts").mkdir(exist_ok=True)
+            for file in files:
+                rel = file.relative_to(source)
+                os.replace(staged / rel, dest / rel)
+PY
   info "Installed. Run with: $INSTALL_DIR/update_all_clis.sh"
 }
 
-ask_frequency() {
-  echo ""
-  echo "How often should the updater run?"
-  echo ""
-  echo "  [1] Daily at 8:00 AM   (default)"
-  echo "  [2] Every 6 hours"
-  echo "  [3] Every 12 hours"
-  echo "  [4] Weekly (Sunday at 8:00 AM)"
-  echo "  [5] Manual — just install, no schedule"
-  echo ""
-  read -r -p "Enter choice [1-5, default 1]: " choice
-  choice="${choice:-1}"
-  echo ""
-}
-
-parse_frequency() {
-  local choice="$1"
-  case "$choice" in
-    2) SCHEDULE_TYPE="interval"; INTERVAL_SEC=21600 ;;  # 6 hours
-    3) SCHEDULE_TYPE="interval"; INTERVAL_SEC=43200 ;;  # 12 hours
-    4) SCHEDULE_TYPE="weekly" ;;
-    5) echo "Skipping LaunchAgent setup."; return 1 ;;
-    *) SCHEDULE_TYPE="daily" ;;
-  esac
-  return 0
-}
-
-write_plist_daily() {
-  local user="$1"
-  local plist_dst="$2"
-  local script_path="$3"
-  local sched_path="$4"
-  cat > "$plist_dst" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>com.${user}.update-all-clis</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>${script_path}</string>
-	</array>
-	<key>StartCalendarInterval</key>
-	<dict>
-		<key>Hour</key>
-		<integer>8</integer>
-		<key>Minute</key>
-		<integer>0</integer>
-	</dict>
-	<key>StandardOutPath</key>
-	<string>${LOG_DIR}/update-all-clis.log</string>
-	<key>StandardErrorPath</key>
-	<string>${LOG_DIR}/update-all-clis.err</string>
-	<key>RunAtLoad</key>
-	<false/>
-	<key>KeepAlive</key>
-	<false/>
-	<key>EnvironmentVariables</key>
-	<dict>
-		<key>UPDATE_ALL_CLIS_NO_NOTIFY</key>
-		<string>1</string>
-		<key>PATH</key>
-		<string>${sched_path}</string>
-	</dict>
-</dict>
-</plist>
-EOF
-}
-
-write_plist_interval() {
-  local user="$1"
-  local plist_dst="$2"
-  local script_path="$3"
-  local sec="$4"
-  local sched_path="$5"
-  cat > "$plist_dst" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>com.${user}.update-all-clis</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>${script_path}</string>
-	</array>
-	<key>StartInterval</key>
-	<integer>${sec}</integer>
-	<key>StandardOutPath</key>
-	<string>${LOG_DIR}/update-all-clis.log</string>
-	<key>StandardErrorPath</key>
-	<string>${LOG_DIR}/update-all-clis.err</string>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<false/>
-	<key>EnvironmentVariables</key>
-	<dict>
-		<key>UPDATE_ALL_CLIS_NO_NOTIFY</key>
-		<string>1</string>
-		<key>PATH</key>
-		<string>${sched_path}</string>
-	</dict>
-</dict>
-</plist>
-EOF
-}
-
-write_plist_weekly() {
-  local user="$1"
-  local plist_dst="$2"
-  local script_path="$3"
-  local sched_path="$4"
-  cat > "$plist_dst" << EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>com.${user}.update-all-clis</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>${script_path}</string>
-	</array>
-	<key>StartCalendarInterval</key>
-	<dict>
-		<key>Weekday</key>
-		<integer>0</integer>
-		<key>Hour</key>
-		<integer>8</integer>
-		<key>Minute</key>
-		<integer>0</integer>
-	</dict>
-	<key>StandardOutPath</key>
-	<string>${LOG_DIR}/update-all-clis.log</string>
-	<key>StandardErrorPath</key>
-	<string>${LOG_DIR}/update-all-clis.err</string>
-	<key>RunAtLoad</key>
-	<false/>
-	<key>KeepAlive</key>
-	<false/>
-	<key>EnvironmentVariables</key>
-	<dict>
-		<key>UPDATE_ALL_CLIS_NO_NOTIFY</key>
-		<string>1</string>
-		<key>PATH</key>
-		<string>${sched_path}</string>
-	</dict>
-</dict>
-</plist>
-EOF
-}
-
-setup_launchd() {
+setup_launchd() (
   local user="${USER:-$(whoami)}"
-  local plist_dst="$HOME/Library/LaunchAgents/com.${user}.update-all-clis.plist"
-  local script_path="$INSTALL_DIR/update_all_clis.sh"
+  local domain label target plist_dst
+  domain="gui/$(id -u)"
+  label="com.${user}.update-all-clis"
+  target="$domain/$label"
+  plist_dst="$HOME/Library/LaunchAgents/$label.plist"
 
-  mkdir -p "$LOG_DIR"
-  mkdir -p "$HOME/Library/LaunchAgents"
-
-  local SCHEDULE_TYPE="daily"
-  local INTERVAL_SEC=0
-
-  ask_frequency
-  parse_frequency "$choice" || return 0
-
-  # Bake the install-time interactive PATH into the agent: launchd jobs
-  # otherwise run with a minimal system PATH and can't find brew, npm,
-  # cargo, and friends (scheduled runs fail with "command not found").
-  local sched_path="$PATH"
-  case "$SCHEDULE_TYPE" in
-    daily)
-      info "Scheduling: daily at 8:00 AM"
-      write_plist_daily "$user" "$plist_dst" "$script_path" "$sched_path"
-      ;;
-    interval)
-      local hours=$((INTERVAL_SEC / 3600))
-      info "Scheduling: every ${hours} hours"
-      write_plist_interval "$user" "$plist_dst" "$script_path" "$INTERVAL_SEC" "$sched_path"
-      ;;
-    weekly)
-      info "Scheduling: weekly on Sunday at 8:00 AM"
-      write_plist_weekly "$user" "$plist_dst" "$script_path" "$sched_path"
-      ;;
+  local default=1 choice
+  [[ ! -f "$plist_dst" ]] || default=keep
+  if [[ -t 0 ]]; then
+    echo "How often should the updater run?"
+    echo "  [1] Daily at 8:00 AM"
+    echo "  [2] Every 6 hours"
+    echo "  [3] Every 12 hours"
+    echo "  [4] Weekly (Sunday at 8:00 AM)"
+    echo "  [5] Just install the updater files"
+    if [[ "$default" == keep ]]; then echo "  [Enter] Keep the existing schedule"; fi
+  fi
+  read -r -p "Enter choice [1-5, default $default]: " choice || choice=""
+  choice="${choice:-$default}"
+  case "$choice" in
+    1|2|3|4|keep) ;;
+    5) info "Skipping LaunchAgent setup."; return 0 ;;
+    *) warn "Unrecognized schedule: $choice" >&2; return 1 ;;
   esac
 
-  # Unload first so re-running install refreshes an existing agent.
-  launchctl unload "$plist_dst" 2>/dev/null || true
-  launchctl load "$plist_dst" 2>/dev/null || true
+  mkdir -p "$LOG_DIR" "$(dirname "$plist_dst")"
+  local stage
+  stage="$(mktemp -d "$(dirname "$plist_dst")/.update-all-clis.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  python3 - "$plist_dst" "$stage/new.plist" "$choice" "$label" "$INSTALL_DIR" "$CONFIG_HOME" <<'PY'
+import os
+import plistlib
+import sys
+from pathlib import Path
+
+dst, temp, choice, label, install, config_home = sys.argv[1:]
+job = {}
+if Path(dst).exists():
+    with open(dst, "rb") as stream:
+        job = plistlib.load(stream)
+    if job.get("Label") != label:
+        sys.exit(f"Unexpected LaunchAgent label in {dst}")
+if choice != "keep":
+    job.pop("StartInterval", None)
+    job.pop("StartCalendarInterval", None)
+    if choice in ("1", "4"):
+        calendar = {"Hour": 8, "Minute": 0}
+        if choice == "4":
+            calendar["Weekday"] = 0
+        job["StartCalendarInterval"] = calendar
+    else:
+        job["StartInterval"] = int({"2": 6, "3": 12}[choice]) * 3600
+    job["RunAtLoad"] = choice in ("2", "3")
+elif not (job.get("StartInterval") or job.get("StartCalendarInterval")):
+    sys.exit("Existing LaunchAgent has no recurring schedule. Select a frequency to install one.")
+
+env = job.setdefault("EnvironmentVariables", {})
+env.setdefault("PATH", os.environ["PATH"])
+env.setdefault("UPDATE_ALL_CLIS_NO_NOTIFY", "1")
+if "XDG_CONFIG_HOME" in os.environ:
+    env["XDG_CONFIG_HOME"] = config_home
+state = Path(env.get("XDG_CONFIG_HOME", config_home)) / "update-all-clis"
+args = job.get("ProgramArguments") or [""]
+args[0] = str(Path(install) / "update_all_clis.sh")
+job.update(Label=label, ProgramArguments=args)
+job.setdefault("KeepAlive", False)
+job.setdefault("StandardOutPath", str(state / "logs" / "update-all-clis.log"))
+job.setdefault("StandardErrorPath", str(state / "logs" / "update-all-clis.err"))
+env.setdefault("UPDATE_ALL_CLIS_SUMMARY_FILE", str(state / "last-run-summary.txt"))
+for path in (job["StandardOutPath"], job["StandardErrorPath"], env["UPDATE_ALL_CLIS_SUMMARY_FILE"]):
+    if path:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+
+with open(temp, "wb") as stream:
+    plistlib.dump(job, stream)
+PY
+
+  local loaded=false
+  if launchctl print "$target" > "$stage/service" 2>/dev/null; then
+    loaded=true
+  fi
+  launchctl enable "$target"
+  if ! $loaded || ! cmp -s "$stage/new.plist" "$plist_dst"; then
+    if $loaded && grep -Eq '^[[:space:]]*pid = [0-9]+' "$stage/service"; then
+      warn "LaunchAgent is running. Retry after this run finishes." >&2
+      return 1
+    fi
+    if [[ -f "$plist_dst" ]]; then cp -p "$plist_dst" "$stage/previous.plist"; fi
+    mv -f "$stage/new.plist" "$plist_dst"
+    if $loaded && ! launchctl bootout "$target"; then
+      if [[ -f "$stage/previous.plist" ]]; then mv -f "$stage/previous.plist" "$plist_dst"; else rm -f "$plist_dst"; fi
+      return 1
+    fi
+    if ! launchctl bootstrap "$domain" "$plist_dst"; then
+      if [[ -f "$stage/previous.plist" ]]; then
+        mv -f "$stage/previous.plist" "$plist_dst"
+        if $loaded; then launchctl bootstrap "$domain" "$plist_dst"; fi
+      else
+        rm -f "$plist_dst"
+      fi
+      return 1
+    fi
+  fi
+  launchctl print "$target" > /dev/null
   info "LaunchAgent installed and loaded."
-  info "  Label: com.${user}.update-all-clis"
-  info "  Logs: $LOG_DIR/update-all-clis.log"
-  info ""
-  info "Manage with:"
-  info "  launchctl unload $plist_dst   # pause"
-  info "  launchctl load    $plist_dst   # resume"
-  info "  launchctl remove  $plist_dst   # remove entirely"
+  info "  Inspect: launchctl print $target"
+)
+
+# Systemd splits Environment and ExecStart on whitespace and expands % specifiers.
+unit_quote() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '"%s"' "${value//%/%%}"
 }
 
 setup_systemd() {
@@ -253,11 +192,12 @@ Description=update-all-clis — update installed CLIs and package managers
 [Service]
 Type=oneshot
 Environment=UPDATE_ALL_CLIS_NO_NOTIFY=1
-Environment=PATH=${PATH}
-Environment=UPDATE_ALL_CLIS_SUMMARY_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/update-all-clis/last-run-summary.txt
-ExecStart=${script_path}
-StandardOutput=append:${LOG_DIR}/update-all-clis.log
-StandardError=append:${LOG_DIR}/update-all-clis.err
+Environment=$(unit_quote "PATH=$PATH")
+Environment=$(unit_quote "XDG_CONFIG_HOME=$CONFIG_HOME")
+Environment=$(unit_quote "UPDATE_ALL_CLIS_SUMMARY_FILE=$CONFIG_HOME/update-all-clis/last-run-summary.txt")
+ExecStart=$(unit_quote "$script_path")
+StandardOutput=append:${LOG_DIR//%/%%}/update-all-clis.log
+StandardError=append:${LOG_DIR//%/%%}/update-all-clis.err
 
 [Install]
 WantedBy=default.target
@@ -276,14 +216,17 @@ WantedBy=timers.target
 EOF
 
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user daemon-reload 2>/dev/null || true
-    systemctl --user enable --now update-all-clis.timer 2>/dev/null || true
+    systemctl --user daemon-reload
+    systemctl --user enable --now update-all-clis.timer
+    systemctl --user is-enabled --quiet update-all-clis.timer
+    systemctl --user is-active --quiet update-all-clis.timer
     info "systemd user timer installed (daily 8:00 AM)."
     info "  systemctl --user status update-all-clis.timer"
     info "  journalctl --user -u update-all-clis.service"
   else
     warn "systemctl not found — unit files written to $unit_dir"
     warn "Enable with: systemctl --user enable --now update-all-clis.timer"
+    return 1
   fi
 }
 
@@ -317,7 +260,8 @@ main() {
 
   if $do_launchd; then
     if [[ "$(uname)" != "Darwin" ]]; then
-      warn "LaunchAgent is macOS-only. skipping."
+      warn "LaunchAgent requires macOS." >&2
+      return 1
     else
       setup_launchd
     fi
@@ -325,7 +269,8 @@ main() {
 
   if $do_systemd; then
     if [[ "$(uname)" != "Linux" ]]; then
-      warn "systemd timer is Linux-only. skipping."
+      warn "systemd timer requires Linux." >&2
+      return 1
     else
       setup_systemd
     fi

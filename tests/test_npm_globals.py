@@ -24,8 +24,11 @@ class NpmGlobalsTests(unittest.TestCase):
         self.report = {}
         self.updates = []
         self.probes = []
+        self.no_change = set()
         self.addCleanup(patch.stopall)
-        patch.dict(os.environ, {"HOME": str(self.home), "NVM_DIR": str(self.home / ".nvm")}).start()
+        patch.dict(os.environ, {"HOME": str(self.home), "NVM_DIR": str(self.home / ".nvm"),
+                                "HOMEBREW_PREFIX": str(self.system)}).start()
+        patch.object(updater, "SYSTEM_PREFIXES", (self.system,)).start()
         self.prefix = patch.object(subprocess, "check_output", return_value=str(self.primary)).start()
         patch.object(subprocess, "run", side_effect=self.fake_npm).start()
 
@@ -35,7 +38,13 @@ class NpmGlobalsTests(unittest.TestCase):
             self.probes.append(prefix)
             data = self.report.get(prefix, {})
             return subprocess.CompletedProcess(args, 1 if data else 0, json.dumps(data), "")
-        self.updates.append((prefix, args[-1]))
+        name = args[-1]
+        self.updates.append((prefix, name))
+        if (prefix, name) not in self.no_change:
+            manifest = prefix / "lib/node_modules" / name / "package.json"
+            data = json.loads(manifest.read_text())
+            data["version"] = self.report[prefix][name]["wanted"]
+            manifest.write_text(json.dumps(data))
         return subprocess.CompletedProcess(args, 0)
 
     def package(self, prefix, name, **extra):
@@ -111,6 +120,9 @@ class NpmGlobalsTests(unittest.TestCase):
         self.package(self.system, "npm")
         self.package(self.system, "corepack")
         self.package(self.primary, "local", _from="local@file:../source")
+        self.package(self.primary, "vendor-tarball", _from="https://example.org/releases/cli.tgz")
+        self.package(self.primary, "code-host", _from="code-host@upstream/repository#v1")
+        self.package(self.primary, "aliased", _from="aliased@npm:different-name@2")
         self.package(self.primary, "private-tool", private=True)
         path = self.package(self.primary, "checkout")
         path.rename(self.home / "checkout")
@@ -120,10 +132,35 @@ class NpmGlobalsTests(unittest.TestCase):
             {"packages": {"node_modules/tarball": {"resolved": "file:../pkg.tgz"}}}))
         self.package(self.primary, "missing")
         self.report[self.primary]["missing"].pop("current")
-        self.package(self.primary, "npm")
+        self.package(self.primary, "npm", _from="npm@latest",
+                     _resolved="https://registry.npmjs.org/npm/-/npm-1.0.0.tgz")
         with redirect_stdout(io.StringIO()):
             self.assertEqual(updater.main(), 0)
         self.assertEqual(self.updates, [(self.primary, "npm")])
+
+    def test_shadowed_host_prefix_keeps_bundled_tools_and_updates_its_other_packages(self):
+        for name in ("cli", "npm", "corepack"):
+            self.package(self.system, name)
+        self.package(self.primary, "cli")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(updater.main(), 0)
+        self.assertEqual(self.updates, [(self.primary, "cli"), (self.system, "cli")])
+        self.assertEqual(self.probes, [self.primary, self.system])
+
+    def test_successful_command_that_left_an_old_manifest_fails_and_continues(self):
+        self.package(self.primary, "stuck", version="1.0.0")
+        self.package(self.primary, "working", version="1.0.0")
+        self.no_change.add((self.primary, "stuck"))
+        error = io.StringIO()
+        with redirect_stderr(error), redirect_stdout(io.StringIO()):
+            self.assertEqual(updater.main(), 1)
+        self.assertIn("did not install stuck@2.0.0", error.getvalue())
+        self.assertEqual(self.updates, [(self.primary, "stuck"), (self.primary, "working")])
+        self.no_change.clear()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(updater.main(), 0)
+        self.assertEqual(self.updates[-1], (self.primary, "stuck"))
+        self.assertEqual(len(self.updates), 3)
 
     def test_failed_prefix_supplies_no_partial_precheck_and_others_still_update(self):
         self.package(self.primary, "tool")
