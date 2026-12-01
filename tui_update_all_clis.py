@@ -6,9 +6,8 @@ reads the plan ("emit lines") produced by lib_update_all_clis.py, runs every
 job with the exact same semantics as the legacy bash executor (parallel cap,
 per-origin lock-group serialization, per-job watchdog timeout, process-tree
 kills, retry + one-shot-fix policy, exit-code conventions), and writes
-result records in the byte-exact format update_all_clis.sh's own executors
-produce — so every post-run step in the shell script (version snapshots,
-run summary, history, notify, changelog) works unchanged. On an interactive
+result records in the format update_all_clis.sh consumes for version
+snapshots, the run summary, history, notifications and changelogs. On an interactive
 terminal it renders the live dashboard; anywhere else (LaunchAgent, CI,
 pipes, --quiet, --no-tui) its plain renderer prints the same lines the bash
 executor would. tests/executor_parity.sh gates that equivalence in CI.
@@ -32,7 +31,9 @@ Emit-line format (one per line, fields separated by \\x1e):
 Results-file format (one per line):
     <ec>\\x1e<record>
     where record is "<kind>\\x1e<name>\\x1e<cmd>\\x1e<ec>\\x1e<start>\\x1e<end>"
-    for known/bulk/uptodate/held jobs and empty for skip jobs —
+    for known/bulk/uptodate/held jobs and empty for skip jobs. An optional
+    trailing field contains a JSON array of package deferrals from the
+    final attempt. Otherwise the records are unchanged,
     mirroring the *.result files update_all_clis.sh's run_updates_parallel
     collects. Exit-code convention: 0 = ok, 3 = skipped (not counted),
     anything else = failed.
@@ -44,6 +45,7 @@ import argparse
 import asyncio
 import atexit
 import contextlib
+import json
 import os
 import re
 import shutil
@@ -119,6 +121,7 @@ class Job:
     note: str = ""  # extra detail ("timed out after 900s", hold source, ...)
     last_line: str = ""  # rolling last output line (ANSI-stripped)
     tail: deque = field(default_factory=lambda: deque(maxlen=8))
+    deferred: dict[str, None] = field(default_factory=dict)  # unique output lines, in order
     completed_seq: int = 0  # completion order across all jobs
     announced: bool = False  # plain renderer: start banner already printed
 
@@ -677,8 +680,13 @@ class Executor:
                     pass
 
     async def _wait_all(self, tasks: list[asyncio.Task]) -> None:
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await self._kill_all()
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    raise result
+        finally:
+            await self._kill_all()
 
     async def _kill_all(self) -> None:
         for proc in list(self.procs):
@@ -707,6 +715,8 @@ class Executor:
             start = int(job.start if job.start is not None else time.time())
             end = int(job.end if job.end is not None else start)
             rec = SEP.join([job.kind, job.name, job.cmd, str(ec), str(start), str(end)])
+            if job.deferred:
+                rec += SEP + json.dumps(list(job.deferred))
         self.results.write(f"{ec}{SEP}{rec}\n")
         self.results.flush()
 
@@ -747,7 +757,15 @@ class Executor:
             if job.kind == KIND_KNOWN and job.name in self.skip:
                 self._complete(job, ST_SKIPPED, EC_SKIP, note="--skip")
                 return
-            await self._run_cmd(job)
+            try:
+                await self._run_cmd(job)
+            except OSError as exc:
+                # A subprocess launch or read can fail independently of the
+                # other jobs. Keep the job and its error in the results.
+                if job.status != ST_RUNNING:
+                    raise
+                job.tail.append(str(exc))
+                self._complete(job, ST_FAILED, 1)
 
     async def _run_cmd(self, job: Job) -> None:
         job.status = ST_RUNNING
@@ -811,9 +829,10 @@ class Executor:
         # Each attempt (retry or fix) reports its own output — don't let a
         # short fix failure display leftovers from an earlier attempt.
         job.tail.clear()
+        job.deferred.clear()
         job.last_line = ""
         proc = await asyncio.create_subprocess_exec(
-            "bash", "-c", cmd,
+            "bash", "-o", "pipefail", "-c", cmd,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -833,6 +852,9 @@ class Executor:
             timed_out = True
             await kill_proc_tree(proc)
         except asyncio.CancelledError:
+            await kill_proc_tree(proc)
+            raise
+        except Exception:
             await kill_proc_tree(proc)
             raise
         finally:
@@ -868,6 +890,8 @@ class Executor:
             return
         if text.lower().startswith(("npm warn", "brew warn")):
             return
+        if text.startswith("Deferred "):
+            job.deferred[text] = None
         if len(text) > 300:
             text = text[:300]
         job.tail.append(text)

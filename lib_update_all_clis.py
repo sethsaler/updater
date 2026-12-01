@@ -669,7 +669,7 @@ def run_check_command(cmd: str, timeout: int = 60) -> tuple[bool, float, str]:
     start = time.time()
     try:
         r = subprocess.run(
-            ["bash", "-c", cmd],
+            ["bash", "-o", "pipefail", "-c", cmd],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -1575,6 +1575,7 @@ def collect_emit_lines(
     known_names = set(self_cmd.keys())
     seen_names: set[str] = set()
     seen_bulk: set[str] = set()
+    known_by_origin: dict[str, set[str]] = {}
     lines: list[str] = []
 
     logger.debug(f"Processing {len(tools)} tools from cache")
@@ -1604,6 +1605,8 @@ def collect_emit_lines(
 
         # Handle known tools
         if name in known_names:
+            owner = _effective_origin(t)
+            known_by_origin.setdefault(owner, set()).add(name)
             if name in seen_names or origin in skip or not origin_allowed_for_known(origin, name):
                 continue
             cmd = self_cmd[name]
@@ -1611,7 +1614,7 @@ def collect_emit_lines(
                 seen_names.add(name)
                 continue
             seen_names.add(name)
-            write_line("known", name, cmd, _effective_origin(t))
+            write_line("known", name, cmd, owner)
             # NOTE: do NOT seen_bulk.add(origin) here. A known tool has its
             # own specific update command, but other, untracked globals from
             # the same origin (e.g. other npm -g packages) still need the
@@ -1645,6 +1648,18 @@ def collect_emit_lines(
         if name not in seen_names:
             seen_names.add(name)
             lines.append(f"skip{EMIT_SEP}{name}{EMIT_SEP}{EMIT_SEP}")
+
+    # A manager whose visible executables all have individual update commands
+    # can still own library-only packages. Add its sweep once, respecting
+    # explicit exclusions that would otherwise be bypassed by this new job.
+    excluded = _parse_csv(os.environ.get("SKIP")) | (held_config or set()) | (held_adhoc or set())
+    major_pins = (held_config_major or set()) | (held_adhoc_major or set())
+    excluded.update(major_pins if major_hold_blocks is None else major_pins.intersection(major_hold_blocks))
+    for origin, names in known_by_origin.items():
+        cmd = bulk_origins.get(origin, "")
+        if (cmd.strip() and origin not in seen_bulk and should_emit_bulk(origin)
+                and not names.intersection(excluded) and all(self_cmd[name].strip() for name in names)):
+            write_line("bulk", origin, cmd, origin)
 
     # Pinned/held jobs: a known tool name or bulk origin listed in config's
     # "hold" array (persistent) or the one-run HOLD= env (ad hoc) becomes a
@@ -1844,9 +1859,15 @@ def probe_version(name: str) -> str:
                 env={**os.environ, "LC_ALL": "C"},
             )
             out = r.stdout or r.stderr
-            if out:
+            if r.returncode == 0 and out:
                 line = out.strip().split("\n")[0].strip()
                 if _looks_like_version(line):
+                    if name == "amp":
+                        # Amp appends the elapsed time since release to its
+                        # build ID and UTC timestamp. Only the latter two
+                        # identify a build across repeated version probes.
+                        line = re.sub(r"(\(released [\dT:.Z+-]+), (?:[^(),]+ ago|just now)\)$",
+                                      r"\1)", line)
                     return line[:220]
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -1866,7 +1887,7 @@ def _probe_single(cmd: tuple[str, ...]) -> str:
             timeout=15,
             env={**os.environ, "LC_ALL": "C"},
         )
-        if r.stdout:
+        if r.returncode == 0 and r.stdout:
             return r.stdout.strip().split("\n")[0].strip()[:220]
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -2422,7 +2443,7 @@ def diff_new_tools(prev_names_path: str, cache_path: str) -> list[str]:
 
 
 def _parse_history_result_line(line: str) -> Optional[dict[str, Any]]:
-    """Parse one shell-emitted job-result line: kind\\x1ename\\x1ecmd\\x1eec\\x1estart\\x1eend."""
+    """Read a job result with an optional seventh field of package deferrals."""
     parts = line.split(EMIT_SEP)
     if len(parts) < 6:
         return None
@@ -2433,7 +2454,15 @@ def _parse_history_result_line(line: str) -> Optional[dict[str, Any]]:
         end = float(end_s)
     except ValueError:
         return None
-    return {"kind": kind, "name": name, "cmd": cmd, "ec": ec, "start": start, "end": end}
+    record = {"kind": kind, "name": name, "cmd": cmd, "ec": ec, "start": start, "end": end}
+    if len(parts) > 6:
+        try:
+            deferred = json.loads(parts[6])
+        except json.JSONDecodeError:
+            deferred = None
+        if isinstance(deferred, list) and all(isinstance(s, str) for s in deferred):
+            record["deferred"] = deferred
+    return record
 
 
 def history_append(
@@ -2464,6 +2493,8 @@ def history_append(
         parsed = _parse_history_result_line(line)
         if not parsed or parsed["kind"] not in ("known", "bulk", "uptodate", "held"):
             continue
+        if parsed["ec"] == 3 and parsed["kind"] != "held":
+            continue
         name = parsed["name"]
         if parsed["kind"] == "held":
             records.append({
@@ -2493,6 +2524,8 @@ def history_append(
             "version_before": before.get(section, {}).get(name, "?"),
             "version_after": after.get(section, {}).get(name, "?"),
         })
+        if parsed.get("deferred"):
+            records[-1]["deferred"] = parsed["deferred"]
 
     if not records:
         return 0
@@ -2503,20 +2536,23 @@ def history_append(
 
     existing: list[str] = []
     if os.path.isfile(history_path):
-        try:
-            with open(history_path, encoding="utf-8") as f:
-                existing = f.read().splitlines()
-        except OSError:
-            existing = []
+        with open(history_path, encoding="utf-8") as f:
+            existing = f.read().splitlines()
 
     combined = existing + [json.dumps(r) for r in records]
     if len(combined) > max_lines:
         combined = combined[-max_lines:]
 
-    tmp_path = history_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(combined) + ("\n" if combined else ""))
-    os.replace(tmp_path, history_path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=hist_dir or ".",
+                                     delete=False) as f:
+        try:
+            f.write("\n".join(combined) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, history_path)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
     return len(records)
 
 
@@ -2530,6 +2566,15 @@ def group_history_by_run(records: list[dict[str, Any]]) -> list[tuple[str, list[
         else:
             groups.append((rid, [r]))
     return groups
+
+
+def _deferred_package_lines(records: list[dict[str, Any]]) -> list[str]:
+    rows = [
+        f"[{record.get('name', '?')}] {message.removeprefix('Deferred ')}"
+        for record in records if isinstance(record.get("deferred"), list)
+        for message in record["deferred"] if isinstance(message, str)
+    ]
+    return sorted(rows)
 
 
 def format_history(history_path: str, n: int = 3) -> str:
@@ -2557,6 +2602,10 @@ def format_history(history_path: str, n: int = 3) -> str:
             out.append("  Failed:")
             for r in failures:
                 out.append(f"    {r.get('name')}")
+        deferred = _deferred_package_lines(recs)
+        if deferred:
+            out.append("  Deferred packages")
+            out.extend(f"    {line}" for line in deferred)
         out.append("")
 
     return "\n".join(out).rstrip("\n") + "\n"
@@ -3221,12 +3270,14 @@ def incremental_scan_merge(
         if d not in handled_dirs:
             new_stats[d] = stats
 
-    # Carry forward cached tools whose directory wasn't touched this run,
-    # and any tool with no "dir" tag at all (pre-migration cache entries,
-    # or entries the shell adds directly without directory gating, e.g. fnm).
+    # Older caches can have untagged binaries. Keep those, but rebuild
+    # manager sentinels (name == origin) from this scan's inventory so an
+    # uninstalled manager does not keep scheduling its old bulk job.
     for t in cached_tools:
         d = t.get("dir")
-        if d is None or d not in handled_dirs:
+        if d is None and t["name"] == t.get("origin") and extra_tools is not None:
+            continue
+        if d not in handled_dirs:
             emit(t["name"], t.get("origin", "?"), d)
 
     out_tools.append({"scanned_at": scanned_at, "count": len(out_tools)})
@@ -4084,7 +4135,10 @@ def _load_major_holds_env() -> Optional[dict[str, dict[str, str]]]:
     if not isinstance(data, dict):
         return None
     block = data.get("block")
-    return block if isinstance(block, dict) else {}
+    unknown = data.get("unknown", [])
+    if not isinstance(block, dict) or not isinstance(unknown, list):
+        return None
+    return {**block, **{name: {"target": "unknown"} for name in unknown if isinstance(name, str)}}
 
 
 # ---------------------------------------------------------------------------
@@ -4524,6 +4578,13 @@ def _cmd_run_summary(args: argparse.Namespace) -> int:
         sys.stdout.write(format_run_summary_table(**kwargs))
     else:
         sys.stdout.write(format_run_summary(**kwargs))
+    if args.results_file:
+        records = [_parse_history_result_line(line) for line in _read_lines(args.results_file)]
+        deferred = _deferred_package_lines([record for record in records if record])
+        if deferred:
+            print("\nDeferred packages")
+            for line in deferred:
+                print(f"  {line}")
     return 0
 
 
@@ -4686,7 +4747,10 @@ def _cmd_unknown_summary(args: argparse.Namespace) -> int:
 
 
 def _cmd_json_summary(args: argparse.Namespace) -> int:
-    print(json.dumps({"ok": int(args.ok), "failed": int(args.fail)}))
+    summary = {"ok": int(args.ok), "failed": int(args.fail)}
+    if args.run_issue:
+        summary["error"] = args.run_issue
+    print(json.dumps(summary))
     return 0
 
 
@@ -4751,6 +4815,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument("held", nargs="?", default="")
         p.add_argument("failed", nargs="?", default="")
         if name == "run-summary":
+            p.add_argument("--results-file", help="job result records with package deferrals")
             p.add_argument("--color", action="store_true",
                            help="colored per-package table for interactive "
                                 "terminals (summary files/email stay plain)")
@@ -4805,6 +4870,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p = _p("unknown-summary", _cmd_unknown_summary); p.add_argument("unknown_log")
     p = _p("json-summary", _cmd_json_summary)
     p.add_argument("ok"); p.add_argument("fail")
+    p.add_argument("run_issue", nargs="?", default="")
     p = _p("insights", _cmd_insights)
     p.add_argument("history_path", nargs="?", default="")
     p.add_argument("--json", action="store_true")

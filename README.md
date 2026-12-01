@@ -14,7 +14,7 @@ Ships with [`update_all_clis.sh`](update_all_clis.sh), [`tool_config.json`](tool
 
 | Origin / Manager | Update command |
 |---|---|
-| npm global packages | Checks registry packages in the active npm prefix, `~/.local`, `~/.npm-global`, `~/.npm-packages`, and installed nvm runtimes. Each update targets its owning prefix. |
+| npm global packages | Checks the active prefix, user prefixes, Homebrew and system prefixes, and installed nvm runtimes. After each update it verifies the package version in the prefix that owns it. |
 | pnpm global packages | `pnpm update -g` |
 | Headlong | Fast-forwards the clean, dedicated Headlong checkout from its configured upstream. Its linked commands share this update. |
 | Entire, Gemini API CLI, Superwhisper CLI | Checks standalone macOS installs against the vendor release. Verifies the archive checksum before replacing a binary. Entire preserves its release channel and updates its bundled Git helper. |
@@ -27,8 +27,8 @@ Ships with [`update_all_clis.sh`](update_all_clis.sh), [`tool_config.json`](tool
 | Cargo (Rust) | `cargo install-update --all --git` for registry and Git installs. Install the helper once with `cargo install cargo-update --locked`. |
 | Conda | `conda update --all` |
 | uv (Python) | Upgrade standalone uv, apply available patch releases to uv-managed CPython, and run `uv tool upgrade <tool>` for each installed tool with an available source. |
-| Go tools | `go install golang.org/x/tools/gopls@latest` |
-| .NET tools | `dotnet tool update --global` |
+| Go tools | Each configured tool uses `go install` with its module path. |
+| .NET tools | `dotnet tool update --global --all` |
 | Krew (kubectl plugins) | `kubectl krew upgrade` |
 | Mise (version manager) | `mise self-update` |
 | fnm (Node) | `fnm update` |
@@ -73,6 +73,7 @@ Base `tool_config.json` ships a **residual-shaped** `known` list (~35 entries): 
 | Goose | Checks the stable release tag before downloading on standalone macOS installs. Uses `goose update` and, if its Sigstore provider fails to initialize, verifies the exact release workflow and tag with `gh attestation verify` before replacing the binary. |
 | Raft Computer | Checks the saved channel's active release and uses Raft’s unattended upgrade option. Older clients approve the exact target returned by Raft and verify the resulting version. |
 | herdr | `herdr update` |
+| Herdr Core | Checks the active standalone macOS bundle against the vendor release, installs the signed bundle when needed, and verifies the active launcher. Other layouts use `herdr-core update`. |
 | Hermes | `hermes update` |
 | Kimi | `kimi update` |
 | lildax | `npm update -g @opencode-ai/cli --prefix ~/.local` (policy override) |
@@ -126,7 +127,7 @@ Or download the updater and its helpers into the current directory:
 for file in update_all_clis.sh tool_config.json lib_update_all_clis.py tui_update_all_clis.py \
             scripts/update_packages.sh scripts/update_uv.py scripts/update_npm_globals.py \
             scripts/update_user_packages.py scripts/update_goose.py scripts/update_raft.py \
-            scripts/update_entire.py scripts/update_jevgram.py scripts/update_unsloth.py \
+            scripts/update_entire.py scripts/update_herdr_core.py scripts/update_jevgram.py scripts/update_unsloth.py \
             scripts/update_standalone_release.py; do
   curl -fsSL --create-dirs "https://raw.githubusercontent.com/sethsaler/updater/main/$file" -o "$file" || exit 1
 done
@@ -229,12 +230,10 @@ Since 0.11.0 there is **one** update executor: the stdlib-only Python runner `tu
 The updater includes several performance optimizations:
 
 - **Parallel execution** — runs 8 concurrent update jobs by default (adjustable with `--parallel=N`)
-- **Version caching** — preserves tool versions across rescans to avoid redundant version probing
 - **Rate limiting** — minimal delay between subprocess calls (0.01s default, configurable via `UAC_RATE_LIMIT_DELAY`)
 - **Parallel version probing** — uses 16 workers for concurrent version checks
 - **Fast failure detection** — 5-second timeout for unresponsive tools during version probing
 - **Outdated pre-checks** — a bulk origin with a configured `check` command (see below) skips its update entirely when the check says nothing's outdated, and a known tool already at the latest version (npm/brew/uv/cargo signals) is skipped the same way
-- **mtime-gated post-run probing** — the post-update version snapshot only re-probes a tool/manager whose binary's mtime actually changed since the pre-run snapshot; everything else reuses the pre-run version string instead of spawning another `--version` call
 - **Incremental discovery scan** — directories are only re-listed when their mtime changed since the last scan (see below); `--rescan` forces a full walk
 - **Single-instance updates** — a short-lived helper locks a file descriptor held by the shell for the run. The Python executor serializes jobs for the same package manager in-process. Dry-run jobs skip per-manager locks.
 
@@ -523,7 +522,7 @@ Version lines are **best effort**; some tools do not expose a parseable version 
    ```json
    "scan_dirs": [{"dir": "$HOME/my-tools/bin", "origin": "manual", "mode": "dir"}]
    ```
-2. **Version caching** — after each update run, tool versions are cached to speed up future runs. The cache preserves version information across rescans to avoid redundant version probing.
+2. **Version history** — real update runs probe the active tools and package managers before and after execution. This captures changes made between runs and upgrades behind an unchanged launcher. The discovery cache stores the last observed versions for inspection.
 3. **Symlink inference** — if a binary in a generic directory (e.g., `~/.local/bin`) is a symlink into a package manager tree (e.g., `node_modules`), it's routed to that manager's bulk update. This includes binaries scanned under uv-ish origins (`uv`, `uv/pip`, `uv/venv`): when the npm global prefix is `~/.local`, npm CLIs land in `~/.local/bin` alongside uv tools, and a `node_modules` symlink target reroutes them to the npm bulk update so they're never misattributed to uv. Target-path inference recognizes the install trees of uv, pipx, Homebrew, bun, deno, Volta, mise, pnpm/Yarn/npm (`node_modules`), Cargo, and dotnet.
 4. **Cache** — by default every run performs a fresh discovery scan (**`CACHE_TTL_HOURS=0`**) so newly installed tools are always found. Set `CACHE_TTL_HOURS=N` to reuse a cache newer than N hours. A normal run performs **at most one** full scan.
 5. **`--no-scan`** — uses the existing cache when possible (see main script help for edge cases).
@@ -659,19 +658,19 @@ All tests should pass before making changes to the core logic.
 ./install.sh --launchd
 ```
 
-The installer will prompt you to choose a schedule:
+The first install defaults to 8:00 a.m. daily, with six-hour, twelve-hour and weekly schedules available. Press Enter on reinstall to keep the existing schedule and its package-manager PATH. An unattended reinstall with `./install.sh --launchd </dev/null` uses the same defaults. The installer verifies that launchd loaded the job.
 
+Scheduled runs write `last-run-summary.txt`, per-job `history.jsonl`, and the raw logs under `~/.config/update-all-clis/`. Run `./update_all_clis.sh --history=3` to inspect the three latest recorded runs.
+
+The summary and history list packages deferred by individual managers, including the reason. If macOS denies a scheduled Herdr Core bundle replacement, run `~/update-all-clis/update_all_clis.sh --only-origins=herdr-core` from a terminal that has permission to update the app. The next scheduled run checks the active launcher against the vendor release again.
+
+### Linux systemd user timer
+
+```bash
+./install.sh --systemd
 ```
-How often should the updater run?
 
-  [1] Daily at 8:00 AM   (default)
-  [2] Every 6 hours
-  [3] Every 12 hours
-  [4] Weekly (Sunday at 8:00 AM)
-  [5] Manual — just install, no schedule
-```
-
-Scheduled runs log to **`~/.config/update-all-clis/logs/`** (`update-all-clis.log` and `.err`).
+The persistent timer runs daily at 8:00 a.m. and catches up on a missed run when the user manager starts. Check the next scheduled run with `systemctl --user list-timers update-all-clis.timer`.
 
 ### Linux (cron)
 

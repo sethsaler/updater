@@ -9,14 +9,22 @@ import subprocess
 import sys
 
 
+SYSTEM_PREFIXES = (Path("/usr/local"), Path("/opt/homebrew"), Path("/home/linuxbrew/.linuxbrew"))
+
+
 def npm_prefixes():
     home = Path.home()
     active = subprocess.check_output(["npm", "prefix", "-g"], text=True).strip()
     if not Path(active).is_absolute():
         raise ValueError("npm prefix -g returned an invalid path")
     nvm = Path(os.environ.get("NVM_DIR", home / ".nvm")) / "versions/node"
+    # A configured user prefix shadows Node's original global store.
+    # Keep checking packages installed there before the prefix was changed.
     candidates = [Path(active), home / ".local", home / ".npm-global", home / ".npm-packages",
-                  *sorted(nvm.glob("*"))]
+                  *sorted(nvm.glob("*")), *SYSTEM_PREFIXES]
+    brew = os.environ.get("HOMEBREW_PREFIX")
+    if brew and Path(brew).is_absolute():
+        candidates.append(Path(brew))
     return Path(active).resolve(), list(dict.fromkeys(p.resolve() for p in candidates if (p / "lib/node_modules").is_dir()))
 
 
@@ -46,7 +54,9 @@ def registry_owned(prefix, name, location, receipt, wanted):
     if package != Path(location) or package.resolve() != package or not (package / "package.json").is_file():
         return False
     nvm = Path(os.environ.get("NVM_DIR", Path.home() / ".nvm")).resolve() / "versions/node"
-    if name in ("npm", "corepack") and (not prefix.is_relative_to(Path.home().resolve()) or prefix.parent == nvm):
+    brew = os.environ.get("HOMEBREW_PREFIX")
+    if name in ("npm", "corepack") and (not prefix.is_relative_to(Path.home().resolve()) or prefix.parent == nvm
+                                        or (brew and prefix == Path(brew).resolve())):
         return False  # The host's Node installation owns its bundled tools.
     manifest = json.loads((package / "package.json").read_text())
     if manifest.get("private") or manifest.get("name") != name:
@@ -57,7 +67,15 @@ def registry_owned(prefix, name, location, receipt, wanted):
         if installed is None or installed >= wanted:
             return False
     entry = receipt.get("packages", {}).get("node_modules/" + name, {})
-    sources = (entry.get("resolved", ""), manifest.get("_resolved", ""), manifest.get("_from", ""))
+    # Resolved registry tarballs commonly have https URLs. An explicit
+    # tarball URL or owner/repo shorthand in the original *requested* spec,
+    # however, tracks a different source even if a same-name registry entry exists.
+    requested = manifest.get("_from", "")
+    if isinstance(requested, str) and requested != name:
+        spec = requested.removeprefix(name + "@")
+        if "/" in spec or ":" in spec:
+            return False
+    sources = (entry.get("resolved", ""), manifest.get("_resolved", ""))
     return not entry.get("link") and not any(
         source.removeprefix(name + "@").startswith(("file:", "link:", "workspace:", "git", "/", "./", "../"))
         for source in sources if isinstance(source, str)
@@ -137,7 +155,19 @@ def main(check=False, skip_active_package=()):
                 print(f"Updating {name} under {prefix}", flush=True)
                 rc = subprocess.run(["npm", "update", "-g", "--prefix", str(prefix),
                                      "--no-audit", "--no-fund", "--", name], env=env).returncode
-                failed |= rc != 0
+                if rc:
+                    failed = True
+                    continue
+                manifest = Path(info["location"]) / "package.json"
+                try:
+                    installed = json.loads(manifest.read_text())
+                    version = semver_key(installed.get("version")) if installed.get("name") == name else None
+                except (OSError, ValueError, AttributeError):
+                    version = None
+                if version is None or version < semver_key(info["wanted"]):
+                    print(f"npm update did not install {name}@{info['wanted']} or newer under {prefix}",
+                          file=sys.stderr)
+                    failed = True
         except (KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
             print(f"npm operation failed under {prefix}: {exc}", file=sys.stderr)
             failed = True

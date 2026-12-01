@@ -268,6 +268,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 SKIP="${SKIP_CLI:-$SKIP}"
+export SKIP
 ONLY_ORIGINS="${ONLY_CLI:-$ONLY_ORIGINS}"
 SKIP_ORIGINS="${SKIP_ORIGINS_CLI:-$SKIP_ORIGINS}"
 
@@ -365,6 +366,7 @@ full_scan() {
   # and a static "manual" row, and brew must win that attribution (first
   # registered row wins; the old hardcoded order did the same).
   if command -v brew >/dev/null 2>&1; then
+    TOOLS_ARRAY+=("brew|brew")
     local brew_prefix
     brew_prefix=$(brew --prefix 2>/dev/null || true)
     if [[ -n "$brew_prefix" ]]; then
@@ -389,13 +391,17 @@ full_scan() {
   # section (tool_config.json + config.local.json — users can extend
   # discovery without editing this script). Dynamic manager-derived rows
   # (npm/go prefixes, globs, sdkman, pnpm) are computed below.
-  local _cdir _corigin _cmode
+  local _cdir _corigin _cmode configured_rows
+  if ! configured_rows=$(python3 "$LIB_SCRIPT" scan-dirs); then
+    echo "Could not read configured scan directories; discovery cache retained." >&2
+    return 1
+  fi
   while IFS=$'\t' read -r _cdir _corigin _cmode; do
     [[ -n "$_cdir" ]] || continue
     # Expand only a leading $HOME token — never eval config content.
     _cdir="${_cdir/#\$HOME/$HOME}"
     _scan_row "$_cdir" "$_corigin" "${_cmode:-dir}"
-  done < <(python3 "$LIB_SCRIPT" scan-dirs 2>/dev/null)
+  done <<< "$configured_rows"
 
   # Combine npm calls into single subprocess for efficiency. `npm ls -g
   # --json` itself still runs every scan (it's a manager query, not a
@@ -441,7 +447,13 @@ full_scan() {
 
   local go_bin_dir=""
   if command -v go >/dev/null 2>&1; then
-    go_bin_dir="$(go env GOPATH 2>/dev/null)/bin"
+    local gopath
+    gopath=$(go env GOPATH 2>/dev/null)
+    if [[ -n "$gopath" ]]; then
+      go_bin_dir="${gopath%%:*}/bin"
+      _scan_row "$go_bin_dir" "go" "dir"
+    fi
+    go_bin_dir=$(go env GOBIN 2>/dev/null)
     [[ -n "$go_bin_dir" ]] && _scan_row "$go_bin_dir" "go" "dir"
   fi
   [[ -n "${GOBIN:-}" ]] && _scan_row "$GOBIN" "go" "dir"
@@ -485,6 +497,17 @@ full_scan() {
     _scan_row "$HOME/.local/share/pnpm/bin" "pnpm" "dir"
     _scan_row "$HOME/.local/share/pnpm" "pnpm" "dir"
   fi
+  # Global libraries may have no executable to discover. Use the manager's
+  # own package directory (including custom global directories) as evidence.
+  local global_dir
+  if command -v pnpm >/dev/null 2>&1; then
+    global_dir=$(pnpm root -g 2>/dev/null)
+    [[ -n "$global_dir" && -d "$global_dir" ]] && TOOLS_ARRAY+=("pnpm|pnpm")
+  fi
+  if command -v yarn >/dev/null 2>&1; then
+    global_dir=$(yarn global dir 2>/dev/null)
+    [[ -n "$global_dir" && -f "$global_dir/package.json" ]] && TOOLS_ARRAY+=("yarn|yarn")
+  fi
 
   local _npm_packages="$HOME/.npm-packages/bin"
   if [[ -z "$npm_prefix" ]] || [[ "${npm_prefix}/lib/node_modules/.bin" != "$_npm_packages" ]]; then
@@ -499,8 +522,9 @@ full_scan() {
     done
   fi
   # Library-only user installs have no bin entry for directory discovery.
-  local user_site
-  for user_site in "$HOME"/Library/Python/3.*/lib/python/site-packages "$HOME"/.local/lib/python3.*/site-packages; do
+  local user_site active_user_site
+  active_user_site=$(python3 -m site --user-site 2>/dev/null)
+  for user_site in "$active_user_site" "$HOME"/Library/Python/3.*/lib/python/site-packages "$HOME"/.local/lib/python3.*/site-packages; do
     if [[ -d "$user_site" ]]; then
       TOOLS_ARRAY+=("pip|pip")
       break
@@ -517,6 +541,7 @@ full_scan() {
   command -v gcloud >/dev/null 2>&1 && TOOLS_ARRAY+=("gcloud|gcloud")
   command -v mas >/dev/null 2>&1 && TOOLS_ARRAY+=("mas|mas")
   command -v tlmgr >/dev/null 2>&1 && TOOLS_ARRAY+=("tlmgr|tlmgr")
+  command -v uv >/dev/null 2>&1 && TOOLS_ARRAY+=("uv|uv")
 
   if [[ -n "$SCAN_PATH" ]] && [[ -z "$NO_SCAN_PATH" ]]; then
     local pdir _prow _skip
@@ -570,18 +595,21 @@ full_scan() {
   # output — an unconditional mv here used to clobber a good cache with an
   # empty file whenever the Python scanner failed, breaking discovery until
   # the next successful --rescan.
-  if python3 "$LIB_SCRIPT" incremental-scan "$CACHE_FILE" "$scanned_at" "$force_flag" "$rows_file" "$extra_file" > "$tmpfile" 2>/dev/null && [[ -s "$tmpfile" ]]; then
-    mv "$tmpfile" "$CACHE_FILE"
+  local scan_status=0
+  if python3 "$LIB_SCRIPT" incremental-scan "$CACHE_FILE" "$scanned_at" "$force_flag" "$rows_file" "$extra_file" > "$tmpfile" &&
+     [[ -s "$tmpfile" ]] && mv "$tmpfile" "$CACHE_FILE"; then
     debug "Cache written to: $CACHE_FILE"
   else
+    scan_status=1
     rm -f "$tmpfile"
     if [[ -f "$CACHE_FILE" ]]; then
-      warn "discovery scan failed — keeping the previous cache at $CACHE_FILE (run with UAC_DEBUG=1 to investigate)"
+      echo "Discovery scan failed; keeping the previous cache at $CACHE_FILE." >&2
     else
-      warn "discovery scan failed and no previous cache exists — no tools will be planned this run"
+      echo "Discovery scan failed and no previous cache exists." >&2
     fi
   fi
   rm -f "$rows_file" "$extra_file"
+  return "$scan_status"
 }
 
 # -------------------------------------------------------------------
@@ -596,7 +624,7 @@ ensure_cache() {
     warn "No cache at $CACHE_FILE — running discovery scan."
     info "Discovering installed tools..."
     full_scan
-    return 0
+    return $?
   fi
 
   local cache_age=99999
@@ -643,9 +671,9 @@ _run_cmd_once() {
   _RUN_TIMED_OUT=""
   _outfile=$(mktemp)
   if [[ -n "$TRACE" ]] && [[ -z "${SUPPRESS_TRACE:-}" ]]; then
-    bash -x -c "$cmd" </dev/null >"$_outfile" 2>&1 &
+    bash -o pipefail -x -c "$cmd" </dev/null >"$_outfile" 2>&1 &
   else
-    bash -c "$cmd" </dev/null >"$_outfile" 2>&1 &
+    bash -o pipefail -c "$cmd" </dev/null >"$_outfile" 2>&1 &
   fi
   local _cmd_pid=$!
   local _elapsed=0
@@ -861,6 +889,20 @@ _run_one_emit_line() {
   fi
 }
 
+# Keep optional deferred-package details from the final command attempt
+# in the same result format as the Python executor.
+_job_result_record() {
+  _RESULT_RECORD="$1${_UAC_SEP}$2${_UAC_SEP}$3${_UAC_SEP}$4${_UAC_SEP}$5${_UAC_SEP}$6"
+  if [[ "$_RUN_OUTPUT" == *"Deferred "* ]]; then
+    local details
+    details=$(python3 -c 'import json, sys
+lines = dict.fromkeys(line.rstrip("\n") for line in sys.stdin if line.startswith("Deferred "))
+if lines:
+    print(json.dumps(list(lines)))' <<< "$_RUN_OUTPUT")
+    [[ -z "$details" ]] || _RESULT_RECORD+="${_UAC_SEP}$details"
+  fi
+}
+
 run_updates_sequential() {
   local line
   for line in "$@"; do
@@ -869,6 +911,7 @@ run_updates_sequential() {
     local _res_type="$EMIT_TYPE" _res_name="$EMIT_NAME" _res_cmd="$EMIT_CMD"
     local _start _end
     _start=$(date +%s)
+    _RUN_OUTPUT=""
     _run_one_emit_line "$line"
     local ec=$?
     _end=$(date +%s)
@@ -879,7 +922,8 @@ run_updates_sequential() {
       [[ "$_dur_int" =~ ^[0-9]+$ ]] && _start=$((_end - _dur_int))
     fi
     if [[ "$_res_type" == "known" || "$_res_type" == "bulk" || "$_res_type" == "uptodate" || "$_res_type" == "held" ]]; then
-      _UAC_RESULT_LINES+=("${_res_type}${_UAC_SEP}${_res_name}${_UAC_SEP}${_res_cmd}${_UAC_SEP}${ec}${_UAC_SEP}${_start}${_UAC_SEP}${_end}")
+      _job_result_record "$_res_type" "$_res_name" "$_res_cmd" "$ec" "$_start" "$_end"
+      _UAC_RESULT_LINES+=("$_RESULT_RECORD")
     fi
     case "$ec" in
       0) ((UPDATE_OK++)) || true ;;
@@ -930,6 +974,7 @@ run_updates_parallel() {
       local _res_type="$EMIT_TYPE" _res_name="$EMIT_NAME" _res_cmd="$EMIT_CMD"
       local _start _end _ec _dur_int
       _start=$(date +%s)
+      _RUN_OUTPUT=""
       _run_one_emit_line "$line"
       _ec=$?
       _end=$(date +%s)
@@ -940,7 +985,8 @@ run_updates_parallel() {
       {
         echo "$_ec"
         if [[ "$_res_type" == "known" || "$_res_type" == "bulk" || "$_res_type" == "uptodate" || "$_res_type" == "held" ]]; then
-          printf '%s\n' "${_res_type}${_UAC_SEP}${_res_name}${_UAC_SEP}${_res_cmd}${_UAC_SEP}${_ec}${_UAC_SEP}${_start}${_UAC_SEP}${_end}"
+          _job_result_record "$_res_type" "$_res_name" "$_res_cmd" "$_ec" "$_start" "$_end"
+          printf '%s\n' "$_RESULT_RECORD"
         fi
       } > "$result_file"
     ) &
@@ -954,8 +1000,10 @@ run_updates_parallel() {
   _UAC_PIDS=()
   # Count results from files (line 1 = exit code; line 2, if present, is the
   # kind/name/cmd/ec/start/end record for history-append).
+  local completed=0
   for result_file in "$result_dir"/*.result; do
     [[ -f "$result_file" ]] || continue
+    completed=$((completed + 1))
     local ec
     ec=$(sed -n '1p' "$result_file")
     case "$ec" in
@@ -968,6 +1016,11 @@ run_updates_parallel() {
     [[ -n "$_rec" ]] && _UAC_RESULT_LINES+=("$_rec")
   done
   rm -rf "$result_dir"
+  if (( completed != result_idx )); then
+    echo "update executor returned $completed results for $result_idx planned jobs" >&2
+    return 1
+  fi
+  return 0
 }
 
 # -------------------------------------------------------------------
@@ -1023,18 +1076,21 @@ run_updates_python() {
     ${_quiet:+--quiet} \
     --skip "$SKIP" \
     --version-string "$UAC_VERSION" || _rc=$?
-  # 130 = interrupted (Ctrl+C): the runner already reported it; don't warn.
-  if (( _rc != 0 && _rc != 130 )); then
-    warn "update runner exited with status $_rc — results may be incomplete"
+  if (( _rc != 0 )); then
+    echo "update runner exited with status $_rc — results may be incomplete" >&2
   fi
   # Ingest results exactly like run_updates_parallel ingests *.result files:
   # each line is "<ec>\x1e<record>" (record empty for skip).
-  local _rline _ec _rec
+  local _rline _ec _rec completed=0 planned=0
+  for _rline in "$@"; do
+    [[ -z "$_rline" ]] || planned=$((planned + 1))
+  done
   while IFS= read -r _rline || [[ -n "$_rline" ]]; do
     [[ -z "$_rline" ]] && continue
     _ec="${_rline%%"${_UAC_SEP}"*}"
     _rec="${_rline#*"${_UAC_SEP}"}"
-    [[ "$_ec" =~ ^[0-9]+$ ]] || continue
+    [[ "$_rline" == *"${_UAC_SEP}"* && "$_ec" =~ ^[0-9]+$ ]] || continue
+    completed=$((completed + 1))
     case "$_ec" in
       0) ((UPDATE_OK++)) || true ;;
       3) ;;
@@ -1043,6 +1099,11 @@ run_updates_python() {
     [[ -n "$_rec" ]] && _UAC_RESULT_LINES+=("$_rec")
   done < "$_results_file"
   rm -f "$_emit_file" "$_results_file"
+  if (( planned != completed )); then
+    echo "update executor returned $completed results for $planned planned jobs" >&2
+    (( _rc != 0 )) || _rc=1
+  fi
+  return "$_rc"
 }
 
 # -------------------------------------------------------------------
@@ -1250,7 +1311,7 @@ main() {
 
 _run_with_instance_lock() {
   if [[ -n "$DOCTOR_MODE" ]]; then
-    ensure_cache
+    ensure_cache || return 1
     export CONFIG_FILE
     export CONFIG_LOCAL_FILE
     export UPDATE_ALL_CLIS_HISTORY_FILE="$HISTORY_FILE"
@@ -1263,7 +1324,7 @@ _run_with_instance_lock() {
   fi
 
   if [[ -n "$JSON_PLAN" ]]; then
-    ensure_cache
+    ensure_cache || return 1
     export CONFIG_FILE
     export CONFIG_LOCAL_FILE
     export ONLY_ORIGINS
@@ -1271,7 +1332,7 @@ _run_with_instance_lock() {
     export UPDATE_ALL_CLIS_HISTORY_FILE="$HISTORY_FILE"
     export HOLD
     python3 "$LIB_SCRIPT" emit-json "$CACHE_FILE"
-    exit 0
+    exit $?
   fi
 
   local _prev_names_snap
@@ -1280,7 +1341,12 @@ _run_with_instance_lock() {
     python3 "$LIB_SCRIPT" cache-names "$CACHE_FILE" > "$_prev_names_snap" 2>/dev/null || true
   fi
 
-  ensure_cache
+  local discovery_status=0
+  ensure_cache || discovery_status=$?
+  if (( discovery_status != 0 )) && [[ ! -f "$CACHE_FILE" ]]; then
+    rm -f "$_prev_names_snap"
+    return "$discovery_status"
+  fi
 
   local _new_tools_snap
   _new_tools_snap=$(mktemp)
@@ -1288,13 +1354,14 @@ _run_with_instance_lock() {
   rm -f "$_prev_names_snap"
 
   if [[ -n "$LIST_MODE" ]]; then
+    rm -f "$_new_tools_snap"
     if [[ -n "$LIST_JSON" ]]; then
-      python3 "$LIB_SCRIPT" list-json "$CACHE_FILE"
-      exit 0
+      python3 "$LIB_SCRIPT" list-json "$CACHE_FILE" || return 1
+      return "$discovery_status"
     fi
     log "${BOLD}Discovered tools:${NC}"
-    python3 "$LIB_SCRIPT" list-human "$CACHE_FILE" 2>/dev/null
-    exit 0
+    python3 "$LIB_SCRIPT" list-human "$CACHE_FILE" || return 1
+    return "$discovery_status"
   fi
 
   log ""
@@ -1355,7 +1422,7 @@ _run_with_instance_lock() {
   _major_holds_file=$(mktemp)
   if [[ -z "$DRY_RUN" ]]; then
     python3 "$LIB_SCRIPT" resolve-major-holds "$CACHE_FILE" > "$_major_holds_file" 2>/dev/null \
-      || echo '{"block":{},"allow":[],"unknown":[]}' > "$_major_holds_file"
+      || rm -f "$_major_holds_file"
     export UAC_MAJOR_HOLDS_FILE="$_major_holds_file"
   else
     rm -f "$_major_holds_file"
@@ -1365,8 +1432,7 @@ _run_with_instance_lock() {
   local emit_tmp
   emit_tmp=$(mktemp)
   local -a lines=()
-  if ! python3 "$LIB_SCRIPT" emit "$CACHE_FILE" > "$emit_tmp" 2>&1; then
-    cat "$emit_tmp" >&2
+  if ! python3 "$LIB_SCRIPT" emit "$CACHE_FILE" > "$emit_tmp"; then
     rm -f "$emit_tmp"
     exit 1
   fi
@@ -1410,11 +1476,12 @@ _run_with_instance_lock() {
     _before_snap=$(mktemp)
     _after_snap=$(mktemp)
     printf '%s\n' "${lines[@]:-}" > "$_emit_snap"
-    # "before" reuses versions cached on the previous run (no subprocess spawns);
-    # "after" probes fresh to capture what changed.
-    python3 "$LIB_SCRIPT" snapshot-versions "$_emit_snap" "$CACHE_FILE" > "$_before_snap" 2>/dev/null || true
+    # Probe the active launcher at both boundaries. A manager or a user can
+    # replace its backing package without changing the launcher itself.
+    python3 "$LIB_SCRIPT" snapshot-versions "$_emit_snap" > "$_before_snap" 2>/dev/null || echo '{}' > "$_before_snap"
   fi
 
+  local run_status=0 run_issue=""
   if [[ -n "$DRY_RUN" ]]; then
     # Dry-run only prints "would run" lines — no locking, no subprocesses
     # beyond echos; deterministic plan order beats parallel subshells here.
@@ -1423,16 +1490,24 @@ _run_with_instance_lock() {
     if (( PARALLEL_JOBS < 2 )); then
       run_updates_sequential "${lines[@]:-}"
     else
-      run_updates_parallel "$PARALLEL_JOBS" "${lines[@]:-}"
+      run_updates_parallel "$PARALLEL_JOBS" "${lines[@]:-}" || run_status=$?
     fi
   else
-    run_updates_python "${lines[@]:-}"
+    run_updates_python "${lines[@]:-}" || run_status=$?
+  fi
+  if (( run_status != 0 )); then
+    run_issue="Update execution was incomplete (executor status $run_status). Counts include recorded jobs only."
+  fi
+  if (( discovery_status != 0 )); then
+    (( run_status != 0 )) || run_status=$discovery_status
+    run_issue="${run_issue:+$run_issue }Discovery failed. This run used the previous inventory."
   fi
 
   if [[ -n "$_emit_snap" ]]; then
-    # "" = no cache reuse; "$_before_snap" = mtime gate, reuse pre-run
-    # version for any tool whose binary mtime hasn't changed since then.
-    python3 "$LIB_SCRIPT" snapshot-versions "$_emit_snap" "" "$_before_snap" > "$_after_snap" 2>/dev/null || true
+    python3 "$LIB_SCRIPT" snapshot-versions "$_emit_snap" > "$_after_snap" 2>/dev/null || echo '{}' > "$_after_snap"
+    local _results_snap
+    _results_snap=$(mktemp)
+    printf '%s\n' "${_UAC_RESULT_LINES[@]:-}" > "$_results_snap"
     # Failed job names for the summary's Failed section (result records are
     # kind\x1ename\x1ecmd\x1eec\x1estart\x1eend; ec 0=ok, 3=skipped).
     local _failed_snap
@@ -1457,7 +1532,7 @@ _run_with_instance_lock() {
     # GREEN is empty under NO_COLOR/--no-color/TERM=dumb, which keeps those
     # runs (and LaunchAgent/CI logs) on the plain format.
     local _summary_out=""
-    local _summary_args=(run-summary "$_before_snap" "$_after_snap" "$UPDATE_OK" "$UPDATE_FAIL" "$_new_tools_snap" "$_held_snap" "$_failed_snap")
+    local _summary_args=(run-summary "$_before_snap" "$_after_snap" "$UPDATE_OK" "$UPDATE_FAIL" "$_new_tools_snap" "$_held_snap" "$_failed_snap" --results-file "$_results_snap")
     [[ -n "$GREEN" ]] && _summary_args+=(--color)
     _summary_out=$(python3 "$LIB_SCRIPT" "${_summary_args[@]}" 2>/dev/null || true)
     if [[ -n "$_summary_out" ]] && [[ -z "$QUIET" ]]; then
@@ -1472,25 +1547,16 @@ _run_with_instance_lock() {
     if _want_notify_popup; then
       python3 "$LIB_SCRIPT" notify-diff "$_before_snap" "$_after_snap" "$UPDATE_OK" "$UPDATE_FAIL" "$_new_tools_snap" "$_held_snap" "$_failed_snap" 2>/dev/null || true
     fi
-    if [[ -n "${UPDATE_ALL_CLIS_SUMMARY_FILE:-}" ]]; then
-      # The file always gets the plain summary (it feeds email/desktop
-      # consumers), so reuse the capture only when it isn't colored.
-      if [[ -n "$_summary_out" ]] && [[ -z "$GREEN" ]]; then
-        printf '%s' "$_summary_out" > "${UPDATE_ALL_CLIS_SUMMARY_FILE}"
-      else
-        python3 "$LIB_SCRIPT" run-summary "$_before_snap" "$_after_snap" "$UPDATE_OK" "$UPDATE_FAIL" "$_new_tools_snap" "$_held_snap" "$_failed_snap" > "${UPDATE_ALL_CLIS_SUMMARY_FILE}" 2>/dev/null || true
-      fi
-    fi
     # Update cache with new version information
     python3 "$LIB_SCRIPT" update-cache-versions "$CACHE_FILE" < "$_after_snap" 2>/dev/null || true
 
     # Append this run's job results to history.jsonl (never on --dry-run).
     if (( ${#_UAC_RESULT_LINES[@]} > 0 )); then
-      local _results_snap
-      _results_snap=$(mktemp)
-      printf '%s\n' "${_UAC_RESULT_LINES[@]}" > "$_results_snap"
-      python3 "$LIB_SCRIPT" history-append "$HISTORY_FILE" "$RUN_ID" "$_results_snap" "$_before_snap" "$_after_snap" 2>/dev/null || true
-      rm -f "$_results_snap"
+      if ! python3 "$LIB_SCRIPT" history-append "$HISTORY_FILE" "$RUN_ID" "$_results_snap" "$_before_snap" "$_after_snap"; then
+        echo "Could not save update results to $HISTORY_FILE" >&2
+        run_issue="${run_issue:+$run_issue }Update history could not be saved."
+        (( run_status != 0 )) || run_status=1
+      fi
     fi
 
     # Changelog digest (best-effort, offline-safe): only on --changelog /
@@ -1498,25 +1564,49 @@ _run_with_instance_lock() {
     # whole block being inside `if [[ -z "$DRY_RUN" ]]`-gated snapshotting).
     # Bodies can be multi-KB; printed to stdout/summary file, never the
     # macOS dialog (notify-diff above never sees it).
+    local _changelog_out=""
     if [[ -n "$CHANGELOG" ]]; then
-      local _changelog_out
       _changelog_out=$(python3 "$LIB_SCRIPT" changelog "$_before_snap" "$_after_snap" 2>/dev/null || true)
       if [[ -n "$_changelog_out" ]]; then
         log ""
         log "$_changelog_out"
-        if [[ -n "${UPDATE_ALL_CLIS_SUMMARY_FILE:-}" ]]; then
-          { echo ""; echo "$_changelog_out"; } >> "${UPDATE_ALL_CLIS_SUMMARY_FILE}" 2>/dev/null || true
-        fi
       fi
     fi
-    rm -f "$_emit_snap" "$_before_snap" "$_after_snap"
+    if [[ -n "${UPDATE_ALL_CLIS_SUMMARY_FILE:-}" ]]; then
+      # Stage the complete plain-text summary alongside its destination, so
+      # a failed write leaves the last readable summary available.
+      local _summary_tmp
+      if [[ -n "$GREEN" ]]; then
+        _summary_out=$(python3 "$LIB_SCRIPT" run-summary "$_before_snap" "$_after_snap" "$UPDATE_OK" "$UPDATE_FAIL" "$_new_tools_snap" "$_held_snap" "$_failed_snap" --results-file "$_results_snap") || _summary_out=""
+      fi
+      if [[ -n "$_summary_out" && -n "$run_issue" ]]; then
+        _summary_out+=$'\n\n'"$run_issue"
+      fi
+      if [[ -n "$_summary_out" && -n "$_changelog_out" ]]; then
+        _summary_out+=$'\n\n'"$_changelog_out"
+      fi
+      if [[ -z "$_summary_out" || -d "$UPDATE_ALL_CLIS_SUMMARY_FILE" ]] ||
+         ! _summary_tmp=$(mktemp "${UPDATE_ALL_CLIS_SUMMARY_FILE}.tmp.XXXXXX") ||
+         ! printf '%s\n' "$_summary_out" > "$_summary_tmp" ||
+         ! mv -f "$_summary_tmp" "$UPDATE_ALL_CLIS_SUMMARY_FILE"; then
+        echo "Could not save update summary to $UPDATE_ALL_CLIS_SUMMARY_FILE" >&2
+        run_issue="${run_issue:+$run_issue }The update summary could not be saved."
+        [[ -z "${_summary_tmp:-}" ]] || rm -f "$_summary_tmp"
+        (( run_status != 0 )) || run_status=1
+      fi
+    fi
+    rm -f "$_emit_snap" "$_before_snap" "$_after_snap" "$_results_snap"
   fi
   rm -f "$_new_tools_snap" "$_held_snap" "$_precheck_file"
   [[ -n "${_major_holds_file:-}" ]] && rm -f "$_major_holds_file"
   [[ -n "${_failed_snap:-}" ]] && rm -f "$_failed_snap"
 
   log ""
-  log "${BOLD}=== Done! ===${NC}"
+  if [[ -n "$run_issue" ]]; then
+    warn "$run_issue"
+  else
+    log "${BOLD}=== Done! ===${NC}"
+  fi
   log "Summary: ${UPDATE_OK} ok, ${UPDATE_FAIL} failed"
 
   # Auto-tip: known entries redundant with bulk coverage
@@ -1549,11 +1639,14 @@ _run_with_instance_lock() {
   log "Run './update_all_clis.sh --list' to see all discovered tools."
 
   if [[ -n "$JSON_SUMMARY" ]]; then
-    python3 "$LIB_SCRIPT" json-summary "$UPDATE_OK" "$UPDATE_FAIL"
+    python3 "$LIB_SCRIPT" json-summary "$UPDATE_OK" "$UPDATE_FAIL" "$run_issue"
   fi
 
   if [[ -n "$DRY_RUN" ]]; then
-    exit 0
+    exit "$run_status"
+  fi
+  if (( run_status != 0 )); then
+    exit "$run_status"
   fi
   if (( UPDATE_FAIL > 0 )); then
     exit 1

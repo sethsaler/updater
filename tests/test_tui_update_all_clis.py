@@ -2,6 +2,7 @@
 """Unit tests for tui_update_all_clis.py."""
 import asyncio
 import io
+import json
 import os
 import sys
 import tempfile
@@ -261,6 +262,17 @@ class TestExecutorBasic(ExecutorTestBase):
         await ex.run()
         self.assertEqual(jobs[0].last_line, "hello-world")
         self.assertIn("hello-world", list(jobs[0].tail))
+
+    async def test_only_final_attempt_deferrals_are_retained_with_full_reasons(self):
+        reason = "Deferred local-wheel: " + "x" * 310
+        jobs = [parse_emit_line(make_emit_line(
+            "known", "pip", "echo 'Deferred first try'; exit 1", "pip",
+            fix=f"echo '{reason}'; echo '{reason}'; echo 'Deferred source checkout'"))]
+        ex, results = self.make_executor(jobs, retries=1)
+        await ex.run()
+        ec, record = self.parse_results(results)[0]
+        self.assertEqual(ec, 0)
+        self.assertEqual(json.loads(record[6]), [reason, "Deferred source checkout"])
 
     async def test_warn_lines_filtered(self):
         jobs = [parse_emit_line(make_emit_line(
